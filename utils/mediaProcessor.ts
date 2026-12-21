@@ -1,6 +1,7 @@
 
 import exifr from 'exifr';
-import { MediaMetadata, PrintSize, ColorInfo, ExifInfo, GpsInfo, TiffInfo, DngInfo } from "../types.ts";
+import { MediaMetadata, PrintSize, ColorInfo, ExifInfo, GpsInfo, TiffInfo, DngInfo, TrackInfo } from "../types.ts";
+import { parseMp4Tracks, fileRangeReader } from "./mp4Tracks.ts";
 
 const getStandardLabel = (w: number, h: number): string | undefined => {
   const pixels = w * h;
@@ -184,6 +185,22 @@ async function probeAudioMetadata(file: File): Promise<{ sampleRate?: number; ch
   }
 }
 
+/** MP4 系ならトラック別ビットレートを返す（それ以外・失敗時は空） */
+async function probeTrackBitrates(file: File): Promise<Pick<MediaMetadata, 'tracks' | 'videoBitrate' | 'audioBitrate'>> {
+  try {
+    const tracks = await parseMp4Tracks(fileRangeReader(file), file.size);
+    if (!tracks) return {};
+    const sumOf = (type: TrackInfo['type']) => {
+      const ts = tracks.filter(t => t.type === type && t.bitrate);
+      return ts.length ? ts.reduce((s, t) => s + (t.bitrate as number), 0) : undefined;
+    };
+    return { tracks, videoBitrate: sumOf('video'), audioBitrate: sumOf('audio') };
+  } catch (e) {
+    console.warn('MP4 track parse failed', e);
+    return {};
+  }
+}
+
 export const extractMetadata = async (file: File): Promise<MediaMetadata> => {
   const baseMetadata: MediaMetadata = {
     fileName: file.name,
@@ -201,6 +218,7 @@ export const extractMetadata = async (file: File): Promise<MediaMetadata> => {
         const duration = video.duration;
         const totalBitrate = (file.size * 8) / duration;
         const audioInfo = await probeAudioMetadata(file);
+        const trackInfo = await probeTrackBitrates(file);
         const standardLabel = getStandardLabel(video.videoWidth, video.videoHeight);
         const uncompressedSize = video.videoWidth * video.videoHeight * 1.5 * 30 * duration; 
 
@@ -210,7 +228,7 @@ export const extractMetadata = async (file: File): Promise<MediaMetadata> => {
           height: video.videoHeight,
           duration,
           totalBitrate,
-          mediaBitrate: totalBitrate * 0.98,
+          ...trackInfo,
           ...audioInfo,
           aspectRatio: `${video.videoWidth}:${video.videoHeight}`,
           standardLabel,
@@ -231,11 +249,12 @@ export const extractMetadata = async (file: File): Promise<MediaMetadata> => {
         const duration = audio.duration;
         const totalBitrate = (file.size * 8) / duration;
         const audioInfo = await probeAudioMetadata(file);
+        const trackInfo = await probeTrackBitrates(file);
         resolve({
           ...baseMetadata,
           duration,
           totalBitrate,
-          mediaBitrate: totalBitrate * 0.98,
+          ...trackInfo,
           ...audioInfo
         });
       };
@@ -344,4 +363,65 @@ export const formatDuration = (seconds: number) => {
   return h > 0 
     ? [h, m, s].map(v => v < 10 ? '0' + v : v).join(':')
     : [m, s].map(v => v < 10 ? '0' + v : v).join(':');
+};
+
+export const formatBitrate = (bps?: number) => bps ? `${(bps / 1000).toFixed(2)} kbps` : 'N/A';
+
+export interface BitrateSummary {
+  fileCount: number;       // 入力されたファイル数
+  measuredCount: number;   // 再生時間が取れて集計に使えたファイル数
+  totalBytes: number;      // 集計対象ファイルの合計サイズ
+  totalDuration: number;   // 集計対象ファイルの合計再生時間（秒）
+  averageBitrate?: number; // 合計ビット数 ÷ 合計再生時間（再生時間で重み付けした平均, bps）
+  meanBitrate?: number;    // 各ファイルのビットレートの単純平均（bps）
+  videoAverageBitrate?: number; // 映像トラックの合計ビット数 ÷ 合計時間（MP4 系のみ）
+  audioAverageBitrate?: number; // 音声トラックの合計ビット数 ÷ 合計時間（MP4 系のみ）
+  trackMeasuredCount: number;   // トラック別の値を取れたファイル数
+}
+
+const hasValidDuration = (d?: number): d is number =>
+  d !== undefined && Number.isFinite(d) && d > 0;
+
+/**
+ * 複数ファイルの平均ビットレートを求める。
+ * 再生時間が取れない（画像・不明・Infinity）ファイルは集計から除外する。
+ */
+export const summarizeBitrates = (
+  items: Pick<MediaMetadata, 'fileSize' | 'duration' | 'tracks'>[]
+): BitrateSummary => {
+  const withTracks = items.filter(i => i.tracks?.length);
+  const trackAverage = (type: TrackInfo['type']) => {
+    let bytes = 0;
+    let duration = 0;
+    for (const i of withTracks) {
+      const ts = i.tracks!.filter(t => t.type === type && t.duration > 0);
+      if (ts.length === 0) continue;
+      bytes += ts.reduce((s, t) => s + t.bytes, 0);
+      duration += Math.max(...ts.map(t => t.duration));
+    }
+    return duration > 0 && bytes > 0 ? (bytes * 8) / duration : undefined;
+  };
+  const trackPart = {
+    trackMeasuredCount: withTracks.length,
+    videoAverageBitrate: trackAverage('video'),
+    audioAverageBitrate: trackAverage('audio'),
+  };
+
+  const measured = items.filter(i => hasValidDuration(i.duration));
+  const totalBytes = measured.reduce((s, i) => s + i.fileSize, 0);
+  const totalDuration = measured.reduce((s, i) => s + (i.duration as number), 0);
+  if (measured.length === 0) {
+    return { fileCount: items.length, measuredCount: 0, totalBytes: 0, totalDuration: 0, ...trackPart };
+  }
+  const meanBitrate =
+    measured.reduce((s, i) => s + (i.fileSize * 8) / (i.duration as number), 0) / measured.length;
+  return {
+    fileCount: items.length,
+    measuredCount: measured.length,
+    totalBytes,
+    totalDuration,
+    averageBitrate: (totalBytes * 8) / totalDuration,
+    meanBitrate,
+    ...trackPart,
+  };
 };
