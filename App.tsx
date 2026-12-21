@@ -1,5 +1,5 @@
 
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import {
   Upload,
   Settings,
@@ -26,8 +26,9 @@ import {
 } from 'lucide-react';
 import { AnalysisStatus } from './types.ts';
 import type { MediaMetadata } from './types.ts';
-import { extractMetadata, formatBytes, formatDuration } from './utils/mediaProcessor.ts';
+import { extractMetadata, formatBitrate, formatBytes, formatDuration } from './utils/mediaProcessor.ts';
 import InfoGrid from './components/InfoGrid.tsx';
+import BatchSummary from './components/BatchSummary.tsx';
 import MetadataSection from './components/MetadataSection.tsx';
 import { RawDataViewer } from './src/components/RawDataViewer.tsx';
 
@@ -40,35 +41,95 @@ const App: React.FC = () => {
   const [copiedToClipboard, setCopiedToClipboard] = useState(false);
   const [debugInfo, setDebugInfo] = useState<any>(null);
   const [showDebug, setShowDebug] = useState(false);
+  // 複数ファイル投入時の解析結果（files[i] と items[i] が対応）
+  const [batch, setBatch] = useState<{ files: File[]; items: MediaMetadata[] } | null>(null);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
+  // 解析を始めるたび・リセットのたびに増やす。古い解析の結果は捨てる
+  const runId = useRef(0);
+  const discard = (items: MediaMetadata[]) =>
+    items.forEach(m => m.previewUrl && URL.revokeObjectURL(m.previewUrl));
 
   const processFile = async (selectedFile: File) => {
+    const id = ++runId.current;
     setError(null);
     setMetadata(null);
     setDebugInfo(null);
+    setBatch(null);
+    setBatchProgress(null);
     setCurrentFile(selectedFile);
     setStatus(AnalysisStatus.EXTRACTING);
 
     try {
       const meta = await extractMetadata(selectedFile);
+      if (id !== runId.current) return discard([meta]);
       setMetadata(meta);
       setStatus(AnalysisStatus.COMPLETED);
     } catch (err) {
+      if (id !== runId.current) return;
       console.error(err);
       setError("解析に失敗しました。ファイル形式が非対応か、読み込み中にエラーが発生しました。");
       setStatus(AnalysisStatus.ERROR);
     }
   };
 
+  const processFiles = async (selectedFiles: File[]) => {
+    if (selectedFiles.length === 0) return;
+    if (selectedFiles.length === 1) return processFile(selectedFiles[0]);
+
+    const id = ++runId.current;
+    setError(null);
+    setMetadata(null);
+    setDebugInfo(null);
+    setCurrentFile(null);
+    setBatch(null);
+    setStatus(AnalysisStatus.EXTRACTING);
+    setBatchProgress({ done: 0, total: selectedFiles.length });
+
+    // 音声デコードでメモリを使うため、並列にせず 1 件ずつ処理する
+    const items: MediaMetadata[] = [];
+    for (const f of selectedFiles) {
+      try {
+        const meta = await extractMetadata(f);
+        if (id !== runId.current) return discard([...items, meta]);
+        items.push(meta);
+      } catch (err) {
+        if (id !== runId.current) return discard(items);
+        console.error(err);
+        items.push({ fileName: f.name, fileSize: f.size, mimeType: f.type || 'application/octet-stream', lastModified: f.lastModified });
+      }
+      setBatchProgress({ done: items.length, total: selectedFiles.length });
+    }
+    setBatch({ files: selectedFiles, items });
+    setBatchProgress(null);
+    setStatus(AnalysisStatus.COMPLETED);
+  };
+
   const onDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    const droppedFile = e.dataTransfer.files?.[0];
-    if (droppedFile) processFile(droppedFile);
+    processFiles(Array.from(e.dataTransfer.files ?? []));
   }, []);
 
-  const reset = () => {
-    if (metadata?.previewUrl) URL.revokeObjectURL(metadata.previewUrl);
+  const selectBatchItem = (index: number) => {
+    if (!batch) return;
+    setDebugInfo(null);
+    setMetadata(batch.items[index]);
+    setCurrentFile(batch.files[index]);
+  };
+
+  const backToBatch = () => {
+    setDebugInfo(null);
     setMetadata(null);
+    setCurrentFile(null);
+  };
+
+  const reset = () => {
+    runId.current++;
+    if (metadata?.previewUrl) URL.revokeObjectURL(metadata.previewUrl);
+    batch?.items.forEach(m => { if (m.previewUrl && m.previewUrl !== metadata?.previewUrl) URL.revokeObjectURL(m.previewUrl); });
+    setMetadata(null);
+    setBatch(null);
+    setBatchProgress(null);
     setCurrentFile(null);
     setStatus(AnalysisStatus.IDLE);
     setError(null);
@@ -156,8 +217,6 @@ const App: React.FC = () => {
     window.addEventListener('keydown', handleKeyPress);
     return () => window.removeEventListener('keydown', handleKeyPress);
   }, [status, metadata]);
-
-  const formatBitrate = (bps?: number) => bps ? `${(bps / 1000).toFixed(2)} kbps` : 'N/A';
 
   const formatAperture = (f?: number) => f !== undefined ? `f/${f}` : undefined;
   const formatExposure = (s?: number): string | undefined => {
@@ -298,13 +357,14 @@ const App: React.FC = () => {
                 </div>
                 <div className="text-center space-y-2">
                   <p className="text-zinc-200 font-bold text-xl">ファイルをドロップして解析開始</p>
+                  <p className="text-zinc-500 text-xs">複数ファイルを入れると平均ビットレートを集計します</p>
                   <p className="text-zinc-500 font-mono text-xs">動画 / 音声 / 写真 / 各種技術フォーマット</p>
                 </div>
                 <div className="mt-4 px-4 py-2 bg-zinc-800/50 rounded-full border border-zinc-700/50 flex items-center gap-2">
                   <Info size={14} className="text-blue-400" />
                   <span className="text-[11px] text-zinc-400 font-medium">ブラウザ内処理のため、容量制限はありません。アップロードは行われません。</span>
                 </div>
-                <input type="file" className="hidden" onChange={(e) => e.target.files?.[0] && processFile(e.target.files[0])} />
+                <input type="file" multiple className="hidden" onChange={(e) => processFiles(Array.from(e.target.files ?? []))} />
               </div>
             </label>
           </div>
@@ -314,6 +374,9 @@ const App: React.FC = () => {
           <div className="h-[60vh] flex flex-col items-center justify-center gap-6 animate-pulse">
             <div className="w-12 h-12 border-4 border-blue-500/20 border-t-blue-500 rounded-full animate-spin"></div>
             <p className="text-zinc-500 font-mono text-sm tracking-widest uppercase">技術仕様を精密スキャン中...</p>
+            {batchProgress && (
+              <p className="text-zinc-600 font-mono text-xs">{batchProgress.done} / {batchProgress.total} ファイル</p>
+            )}
           </div>
         )}
 
@@ -326,8 +389,17 @@ const App: React.FC = () => {
           </div>
         )}
 
+        {status === AnalysisStatus.COMPLETED && batch && !metadata && (
+          <BatchSummary items={batch.items} onSelect={selectBatchItem} />
+        )}
+
         {metadata && (
           <div className="animate-in fade-in slide-in-from-bottom-8 duration-700 space-y-8 pb-12">
+            {batch && (
+              <button onClick={backToBatch} className="text-xs bg-zinc-800 hover:bg-zinc-700 px-4 py-1.5 rounded-full transition-all border border-zinc-700">
+                ← 一覧に戻る（{batch.items.length} ファイル）
+              </button>
+            )}
             <div className="grid lg:grid-cols-12 gap-8 items-stretch">
               {/* Preview Box */}
               <div className="lg:col-span-5 bg-zinc-900 rounded-[2rem] border border-zinc-800 overflow-hidden relative shadow-2xl">
@@ -433,10 +505,30 @@ const App: React.FC = () => {
                       <p className="text-lg font-mono font-bold text-zinc-300">{formatBytes(metadata.uncompressedSize || 0)}</p>
                     </div>
                     <div className="bg-zinc-950/50 border border-zinc-800/50 p-4 rounded-2xl">
-                      <p className="text-[10px] text-zinc-500 font-bold uppercase mb-1">推定メディアビットレート</p>
-                      <p className="text-lg font-mono font-bold text-zinc-300">{formatBitrate(metadata.mediaBitrate)}</p>
+                      <p className="text-[10px] text-zinc-500 font-bold uppercase mb-1">総ビットレート（コンテナ込み）</p>
+                      <p className="text-lg font-mono font-bold text-zinc-300">{formatBitrate(metadata.totalBitrate)}</p>
                     </div>
+                    {(['video', 'audio'] as const).map(type => {
+                      const tracks = metadata.tracks?.filter(t => t.type === type) ?? [];
+                      const bitrate = type === 'video' ? metadata.videoBitrate : metadata.audioBitrate;
+                      if (!metadata.duration) return null; // 画像など
+                      if (metadata.tracks ? tracks.length === 0 : type === 'video' && !metadata.width) return null;
+                      return (
+                        <div key={type} className="bg-zinc-950/50 border border-zinc-800/50 p-4 rounded-2xl">
+                          <p className="text-[10px] text-zinc-500 font-bold uppercase mb-1">{type === 'video' ? '映像' : '音声'}ビットレート</p>
+                          <p className="text-lg font-mono font-bold text-zinc-300">{formatBitrate(bitrate)}</p>
+                          {tracks.length > 0 && (
+                            <p className="text-[10px] text-zinc-600 font-mono mt-1">{tracks.map(t => t.codec ?? '?').join(' / ')}</p>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
+                  {metadata.duration && !metadata.tracks && (
+                    <p className="text-[10px] text-zinc-600 leading-relaxed">
+                      映像・音声別のビットレートは MP4 / MOV / M4A 形式のみ対応しています。この形式では総ビットレートのみ表示します。
+                    </p>
+                  )}
                 </div>
 
                 <div className="bg-blue-600/5 border border-blue-500/20 rounded-3xl p-6 flex flex-col justify-between">

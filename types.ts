@@ -94,6 +94,15 @@ export interface DngInfo {
   imageLength?: number;
 }
 
+export interface TrackInfo {
+  id: number;
+  type: 'video' | 'audio' | 'other';
+  codec?: string;   // stsd のフォーマット（avc1, hvc1, mp4a など）
+  bytes: number;    // サンプルサイズ表から求めたペイロード量
+  duration: number; // 秒
+  bitrate?: number; // bps
+}
+
 export interface MediaMetadata {
   fileName: string;
   fileSize: number;
@@ -102,8 +111,10 @@ export interface MediaMetadata {
   width?: number;
   height?: number;
   duration?: number;
-  totalBitrate?: number;
-  mediaBitrate?: number;
+  totalBitrate?: number;          // ファイルサイズ ÷ 再生時間（コンテナ込み）
+  tracks?: TrackInfo[];           // MP4 系のみ：トラック別の実測値
+  videoBitrate?: number;          // 映像トラックの合計ビットレート
+  audioBitrate?: number;          // 音声トラックの合計ビットレート
   sampleRate?: number;
   channels?: number;
   aspectRatio?: string;
